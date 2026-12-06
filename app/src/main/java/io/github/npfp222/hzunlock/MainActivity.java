@@ -20,9 +20,11 @@ import android.graphics.drawable.Icon;
 import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
@@ -54,6 +56,7 @@ import rikka.shizuku.Shizuku;
 public final class MainActivity extends Activity implements ServiceBridge.Listener {
     static final String ACTION_TOGGLE = "io.github.npfp222.hzunlock.TOGGLE";
     private static final int PERMISSION = 32;
+    private static final String KEY_PENDING_TOGGLE = "pendingToggle";
     private static final String AUTHOR = "npfp222";
     private static final String AUTHOR_URL = "https://github.com/npfp222";
     private static final String REPO_URL = Report.REPO_URL;
@@ -80,6 +83,7 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
     private TextView sliderHint;
     private Switch powerSwitch;
     private TextView statusLine;
+    private TextView settingsNote;
     private LinearLayout reconnectGroup;
     private TextView reconnectText;
     private TextView reconnectButton;
@@ -108,6 +112,8 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
     private boolean dragging;
     private boolean restoredThisConnection;
     private boolean pendingToggle;
+    /** Set once High Refresh was turned back on after the user's Undo, so the poll doesn't repeat it. */
+    private boolean restartedAfterUndo;
     private boolean updatingViews;
     private String message;
     private AlertDialog dialog;
@@ -145,7 +151,19 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
         int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
         WindowInsetsController bars = getWindow().getInsetsController();
         if (bars != null) bars.setSystemBarsAppearance(dark ? 0 : light, light);
-        handleIntent(getIntent());
+        // A recreated screen (a monitor reconnecting moves it, say) or one reopened from Recents
+        // still carries the launch intent; the toggle shortcut must run only once.
+        if (savedInstanceState != null) {
+            pendingToggle = savedInstanceState.getBoolean(KEY_PENDING_TOGGLE);
+        } else if ((getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            handleIntent(getIntent());
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putBoolean(KEY_PENDING_TOGGLE, pendingToggle);
     }
 
     @Override
@@ -231,7 +249,7 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
                 prefs.push(service);
                 JSONObject snapshot = new JSONObject(service.getState());
                 // A session that turned itself off to undo a monitor mode switch stays off.
-                if (snapshot.has("rolledBack")) prefs.setWantOn(false);
+                if (snapshot.has("rolledBack") && !snapshot.optBoolean("undoneByUser")) prefs.setWantOn(false);
                 boolean restore = !restoredThisConnection && prefs.restore() && prefs.wantOn()
                         && !snapshot.optBoolean("running") && !pendingToggle;
                 if (restore) {
@@ -276,11 +294,18 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
 
     private void apply(IDisplayService service, JSONObject snapshot) {
         if (bridge.service() != service) return;
-        if (snapshot.has("rolledBack") && prefs.wantOn()) prefs.setWantOn(false);
+        boolean undone = snapshot.has("rolledBack") && snapshot.optBoolean("undoneByUser");
+        if (snapshot.has("rolledBack") && !undone && prefs.wantOn()) prefs.setWantOn(false);
         state = snapshot;
         setupGroup.setVisibility(View.GONE);
         render();
         alertCrash();
+        // Undo, tapped by the user, is back to where the monitor was: High Refresh goes on again, once.
+        if (!undone) restartedAfterUndo = false;
+        else if (!restartedAfterUndo && !busy && !snapshot.optBoolean("running")) {
+            restartedAfterUndo = true;
+            command(prefs::start);
+        }
     }
 
     private void command(Command command) {
@@ -538,9 +563,8 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
         coolSwitch.setChecked(prefs.coolDown());
         fixSwitch.setChecked(prefs.autoReconnect());
         updateSwitch.setChecked(prefs.updateCheck());
-        TextView settingsNote = footer(column);
-        settingsNote.setText("Check for Updates asks GitHub once a day and lets you know about major updates. "
-                + "Check for Updates under About shows every update. Nothing about your phone or monitor is sent.");
+        settingsNote = footer(column);
+        settingsNote.setText(SETTINGS_NOTE);
 
         // More
         LinearLayout more = group(column, 22);
@@ -821,21 +845,38 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
                 status += String.format(Locale.US, " The monitor runs at %d Hz, so motion is a little less even than at "
                         + "a rate that divides it.", link);
             }
+            if (monitor.has("phoneLimitHz")) {
+                status += String.format(Locale.US, " Apps are timed by the phone screen that's on, which only goes up to %d Hz. "
+                        + "The phone's other screen goes higher; switch to it for higher rates.",
+                        Math.round(monitor.optDouble("phoneLimitHz")));
+                alert = true;
+            }
         } else if (running) {
             status = "On. Connect a monitor to use it.";
         } else if (state.has("rolledBack")) {
             status = state.optString("rolledBack");
             alert = true;
+        } else if (!Build.MANUFACTURER.equalsIgnoreCase("samsung")) {
+            status = "HzUnlock only works with Samsung DeX, on Samsung Galaxy phones and tablets.";
+            alert = true;
         } else {
             status = "Off. DeX keeps apps at 60 Hz.";
         }
+        if (running && message == null && monitor != null && monitor.optDouble("fastestHz") > 100 && batterySaver()) {
+            status += "\n\nBattery Saver is on, which can hold DeX at 100 Hz. Turn it off to reach higher rates.";
+            alert = true;
+        }
         statusLine.setText(status);
         statusLine.setTextColor(alert ? c.warn : c.secondary);
+        // Cool Down lowers rates through the phone screen; without that, it can't act.
+        boolean coolInert = caps != null && prefs.coolDown() && !caps.optBoolean("phoneRates");
+        if (settingsNote != null) settingsNote.setText(coolInert ? "Cool Down needs the phone screen's rate control, which this phone doesn't "
+                + "allow, so it can't lower the rate here.\n\n" + SETTINGS_NOTE : SETTINGS_NOTE);
 
         boolean modeControl = caps != null && caps.optBoolean("monitorModes");
         boolean switching = state != null && state.has("modeSwitch");
         String connection = connected && monitor != null && !state.optBoolean("reconnecting") && !switching
-                ? connectionAdvice(monitor, modeControl) : null;
+                ? connectionAdvice(monitor, modeControl ? null : noModeChoice(caps)) : null;
         reconnectGroup.setVisibility(connection != null ? View.VISIBLE : View.GONE);
         if (connection != null) {
             // Reconnecting can't reach a mode the monitor lists but didn't start in; it only helps
@@ -860,11 +901,31 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
         return Math.round(monitor.optDouble("linkHz")) <= 61 && monitor.optInt("maxHz", (int) fastest) <= 61;
     }
 
+    /** Why this phone has no Monitor Mode, from what the service found it lacks. */
+    private static String noModeChoice(JSONObject caps) {
+        if (caps != null && !caps.optBoolean("displayConfig")) {
+            return "This phone has no Qualcomm display service, which HzUnlock needs to choose the monitor's mode "
+                    + "(Exynos and Tensor phones don't have it).";
+        }
+        return "HzUnlock can't choose the monitor's mode on this phone.";
+    }
+
+    private static final String SETTINGS_NOTE = "Check for Updates asks GitHub once a day and lets you know about major "
+            + "updates. Check for Updates under About shows every update. Nothing about your phone or monitor is sent.";
+
+    /** True while Android's Battery Saver is on; it can hold DeX at 100 Hz. */
+    private boolean batterySaver() {
+        PowerManager power = getSystemService(PowerManager.class);
+        return power != null && power.isPowerSaveMode();
+    }
+
     /**
      * Explains the difference between the active mode and the modes Android lists for this
      * connection. With Monitor Mode available, the card below covers faster listed modes.
+     * {@code noModeChoice} is why it isn't available, or null when it is.
      */
-    private static String connectionAdvice(JSONObject monitor, boolean modeControl) {
+    private static String connectionAdvice(JSONObject monitor, String noModeChoice) {
+        boolean modeControl = noModeChoice == null;
         long link = Math.round(monitor.optDouble("linkHz"));
         long fastest = Math.round(monitor.optDouble("fastestHz"));
         String advice = null;
@@ -887,8 +948,7 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
         boolean chosen = kept != null && kept.equals(active) || start != null && start.equals(active);
         if (!modeControl && monitor.optBoolean("fasterListed") && !chosen) {
             String listed = String.format(Locale.US, "The monitor started at %d Hz but also lists %d Hz. Reconnecting won't "
-                    + "change that; a preset in the monitor's menu might. Choosing the monitor's mode needs a Snapdragon "
-                    + "phone or root.", link, fastest);
+                    + "change that; a preset in the monitor's menu might. ", link, fastest) + noModeChoice;
             advice = advice == null ? listed : advice + "\n\n" + listed;
         }
         JSONObject lower = monitor.optJSONObject("lowerRes");
@@ -934,7 +994,9 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
             if (switching.optBoolean("confirm")) {
                 phase = "confirm";
                 modeTitle.setText("Keep " + name + "?");
-                modeText.setText(String.format(Locale.US, "Screen dark? Just wait. It switches back in %d s.", left));
+                String doubt = switching.optBoolean("resizes") ? "Picture dark, cut off, or in a corner? Don't tap Keep."
+                        : "Screen dark? Just wait.";
+                modeText.setText(String.format(Locale.US, "%s It switches back in %d s.", doubt, left));
                 modePrimary.setText("Keep");
                 modePrimary.setOnClickListener(v -> command(s -> s.confirmMonitorMode(true)));
                 modePrimary.setVisibility(View.VISIBLE);
@@ -1045,11 +1107,16 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(dp(24), dp(4), dp(24), dp(8));
         scroll.addView(list);
-        label(list, "The monitor goes dark for a few seconds. Then tap Keep.", 14, c.secondary, Typeface.NORMAL);
+        JSONObject caps = state.optJSONObject("caps");
+        boolean replug = caps != null && caps.optBoolean("replugToSwitch");
+        boolean warnSize = caps != null && "start".equals(caps.optString("modeMethod"));
+        label(list, replug ? "You'll be asked to unplug the monitor and plug it back in. Then tap Keep."
+                : "The monitor goes dark for a few seconds. Then tap Keep.", 14, c.secondary, Typeface.NORMAL);
         for (Map.Entry<String, List<JSONObject>> group : bySize.entrySet()) {
             JSONObject first = group.getValue().get(0);
             boolean current = first.optInt("width") == currentWidth && first.optInt("height") == currentHeight;
-            TextView header = label(list, group.getKey() + (current ? " (now)" : ""), 13, c.secondary, Typeface.BOLD);
+            String note = current ? " (now)" : warnSize ? " · may break the picture" : "";
+            TextView header = label(list, group.getKey() + note, 13, c.secondary, Typeface.BOLD);
             top(header, 16);
             group.getValue().sort((a, b) -> Integer.compare(b.optInt("hz"), a.optInt("hz")));
             for (JSONObject choice : group.getValue()) {

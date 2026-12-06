@@ -16,7 +16,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.StringJoiner;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -28,8 +31,8 @@ final class DisplayControl {
     private static final Class<?> SC = load("android.view.SurfaceControl");
     private static final Method IDS = find(SC, "getPhysicalDisplayIds");
     private static final Method TOKEN = find(SC, "getPhysicalDisplayToken", long.class);
-    private static final Method STATIC_INFO = find(SC, "getStaticDisplayInfo", long.class);
-    private static final Method DYNAMIC_INFO = find(SC, "getDynamicDisplayInfo", long.class);
+    private static final Method STATIC_INFO = findInfo("getStaticDisplayInfo");
+    private static final Method DYNAMIC_INFO = findInfo("getDynamicDisplayInfo");
     private static final Method GET_SPECS = find(SC, "getDesiredDisplayModeSpecs", IBinder.class);
     private static final Method SET_SPECS = findSetSpecs();
     private static final SurfaceFlingerCodes.Codes CODES = SurfaceFlingerCodes.discover();
@@ -55,12 +58,27 @@ final class DisplayControl {
 
     /** SurfaceFlinger display info with real mode ids (needed to hold a policy). */
     static boolean canReadModes() {
-        return IDS != null && STATIC_INFO != null && DYNAMIC_INFO != null;
+        return IDS != null && usable(STATIC_INFO) && usable(DYNAMIC_INFO);
     }
 
     /** Holding a display's refresh policy (used to pace apps from the phone panel). */
     static boolean canHoldPolicy() {
         return canReadModes() && TOKEN != null && GET_SPECS != null && SET_SPECS != null;
+    }
+
+    /**
+     * False with the Android 13 policy, which bounds only the panel's own refresh rate, so apps
+     * can't be held below it.
+     */
+    static boolean canCapRenderRate() {
+        Class<?> specs = load("android.view.SurfaceControl$DesiredDisplayModeSpecs");
+        if (specs == null) return true;
+        try {
+            specs.getField("primaryRanges");
+            return true;
+        } catch (NoSuchFieldException e) {
+            return false;
+        }
     }
 
     /** SurfaceFlinger's forcePacesetter calls exist and their numbers were found. */
@@ -78,6 +96,32 @@ final class DisplayControl {
             return true;
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    /**
+     * For reports: null when {@link #hasHighResolutionSwitch()}, else why not, and the calls with
+     * related names that Samsung's service does have. A One UI release may name the switch
+     * differently, which this shows.
+     */
+    static String highResolutionProblem() {
+        Object samsung = null;
+        try {
+            samsung = dexService();
+            samsung.getClass().getMethod("enableHighResolutionsForExternalDesktop", boolean.class);
+            return null;
+        } catch (Exception e) {
+            // Without the service there are no calls to list.
+            if (samsung == null) return describe(e);
+            TreeSet<String> related = new TreeSet<>();
+            for (Method method : samsung.getClass().getMethods()) {
+                String name = method.getName().toLowerCase(Locale.ROOT);
+                if (!name.contains("highresol") && !name.contains("external") && !name.contains("dex")) continue;
+                StringJoiner types = new StringJoiner(", ", method.getName() + "(", ")");
+                for (Class<?> type : method.getParameterTypes()) types.add(type.getSimpleName());
+                related.add(types.toString());
+            }
+            return describe(e) + "; related calls: " + (related.isEmpty() ? "none" : String.join(", ", related));
         }
     }
 
@@ -118,8 +162,8 @@ final class DisplayControl {
 
     /** The display as SurfaceFlinger sees it, or null while it's mid-hotplug (no info or no active mode yet). */
     private static Info sfInfo(long id, boolean on) throws ReflectiveOperationException {
-        Object stat = STATIC_INFO.invoke(null, id);
-        Object dyn = DYNAMIC_INFO.invoke(null, id);
+        Object stat = displayInfo(STATIC_INFO, id);
+        Object dyn = displayInfo(DYNAMIC_INFO, id);
         if (stat == null || dyn == null) return null;
         boolean internal = (Boolean) field(stat, "isInternal");
         String name = internal ? "Phone screen" : "External display";
@@ -172,7 +216,8 @@ final class DisplayControl {
     private static Long physicalId(Display display) {
         try {
             Object address = Display.class.getMethod("getAddress").invoke(display);
-            if (address == null || !address.getClass().getName().endsWith("$Physical")) return null;
+            if (address == null) return null;
+            // DisplayAddress$Physical, or $StablePhysical on Android 17; other kinds lack the method.
             return (Long) address.getClass().getMethod("getPhysicalDisplayId").invoke(address);
         } catch (ReflectiveOperationException | RuntimeException e) {
             return null;
@@ -367,6 +412,24 @@ final class DisplayControl {
         } catch (NoSuchMethodException e) {
             return null;
         }
+    }
+
+    /** A display info getter: by physical display id on Android 14+, by display token on Android 13. */
+    private static Method findInfo(String name) {
+        Method byId = find(SC, name, long.class);
+        return byId != null ? byId : find(SC, name, IBinder.class);
+    }
+
+    private static boolean usable(Method info) {
+        return info != null && (info.getParameterTypes()[0] == long.class || TOKEN != null);
+    }
+
+    /** Calls a {@link #findInfo} getter for display {@code id}; null when the display has no token. */
+    private static Object displayInfo(Method getter, long id) throws ReflectiveOperationException {
+        if (getter.getParameterTypes()[0] == long.class) return getter.invoke(null, id);
+        IBinder token = token(id);
+        // The token getter throws on null, which a display being removed has.
+        return token == null ? null : getter.invoke(null, token);
     }
 
     /** setDesiredDisplayModeSpecs(IBinder, specs) or (IBinder, specs[]), depending on the release. */

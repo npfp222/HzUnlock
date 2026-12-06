@@ -38,6 +38,11 @@ final class DisplayConfig {
             return Math.round(hz());
         }
 
+        /** How far the rate is from a whole number: 0.12 for 119.88 Hz. */
+        float offset() {
+            return Math.abs(hz() - roundHz());
+        }
+
         boolean is(int w, int h, int rate) {
             return width == w && height == h && roundHz() == rate;
         }

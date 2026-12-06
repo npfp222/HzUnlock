@@ -1,8 +1,10 @@
 package io.github.npfp222.hzunlock;
 
+import android.annotation.SuppressLint;
 import android.app.PendingIntent;
 import android.content.Intent;
 import android.graphics.drawable.Icon;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.service.quicksettings.Tile;
@@ -86,7 +88,7 @@ public final class HzTileService extends TileService implements ServiceBridge.Li
                 prefs.push(service);
                 JSONObject state = new JSONObject(service.getState());
                 // A session that turned itself off to undo a monitor mode switch stays off.
-                if (state.has("rolledBack")) prefs.setWantOn(false);
+                if (state.has("rolledBack") && !state.optBoolean("undoneByUser")) prefs.setWantOn(false);
                 if (!restored && !clickPending && prefs.restore() && prefs.wantOn() && !state.optBoolean("running")) {
                     prefs.start(service);
                     state = new JSONObject(service.getState());
@@ -153,8 +155,15 @@ public final class HzTileService extends TileService implements ServiceBridge.Li
         tile.updateTile();
     }
 
+    // Android 13 has only the Intent form, which Android 14+ refuses.
+    @SuppressLint("StartActivityAndCollapseDeprecated")
+    @SuppressWarnings("deprecation")
     private void openApp() {
         Intent intent = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        startActivityAndCollapse(PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startActivityAndCollapse(PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE));
+        } else {
+            startActivityAndCollapse(intent);
+        }
     }
 }

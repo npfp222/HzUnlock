@@ -1,5 +1,6 @@
 package io.github.npfp222.hzunlock;
 
+import android.os.Build;
 import android.os.IBinder;
 import android.os.SystemClock;
 
@@ -223,6 +224,10 @@ final class RefreshSession {
     private int switchTries;
     /** True when the switch is an automatic rescue after a lost high-refresh connection. */
     private boolean switchRescue;
+    /** True when the start mode being switched to has another resolution. */
+    private boolean switchResizes;
+    /** True after an undo without DeX's switch, until the replug it asks for. */
+    private boolean awaitingReplug;
     /**
      * Until when a monitor that left after starting in the target mode may come back. DeX
      * disconnects and re-adds the monitor about 8 s after its high-res switch reconnects it
@@ -254,7 +259,10 @@ final class RefreshSession {
     /** The monitor HzUnlock last moved app timing onto, and when (elapsedRealtime). */
     private Long pacedMonitor;
     private long pacedSince;
-    /** True once SurfaceFlinger refused to draw apps below the phone panel's own rate. */
+    /**
+     * True when apps can't be drawn below the phone panel's own rate: the policy has no field for
+     * it (Android 13), or SurfaceFlinger refused.
+     */
     private volatile boolean noRenderCaps;
     /**
      * True once SurfaceFlinger didn't keep the phone panel at one of its own modes several times
@@ -295,6 +303,11 @@ final class RefreshSession {
     private final Set<String> failedModes = new HashSet<>();
     /** Why the session last turned itself off to recover the picture; cleared on the next start. */
     private volatile String rolledBack;
+    /**
+     * True when {@link #rolledBack} came from the user tapping Undo, not from a failure. The app
+     * then turns High Refresh back on, so the monitor returns to where it was before the switch.
+     */
+    private volatile boolean undoneByUser;
     /** True when the last reconnect threw before it finished. */
     private volatile boolean reconnectFailed;
     private String notice;
@@ -339,6 +352,7 @@ final class RefreshSession {
         // Use the timing transactions only if their numbers were found in this firmware's libgui
         // and SurfaceFlinger's scheduler reports the forced-pacesetter state they change.
         noPacesetter = !DisplayControl.hasPacesetterCalls() || !DisplayControl.forcedPacesetter().supported();
+        noRenderCaps = !DisplayControl.canCapRenderRate();
         thermalStatus = DisplayControl.thermalStatus();
     }
 
@@ -386,7 +400,9 @@ final class RefreshSession {
         if (worker != null) return "High refresh is on.";
         if (noPacesetter && !DisplayControl.canHoldPolicy()) {
             log.add("Couldn't start: no pacesetter calls and no display policy control.");
-            return "This phone doesn't expose the display controls HzUnlock needs.";
+            return Build.MANUFACTURER.equalsIgnoreCase("samsung")
+                    ? "This phone doesn't expose the display controls HzUnlock needs."
+                    : "HzUnlock only works with Samsung DeX, on Samsung Galaxy phones and tablets.";
         }
         try {
             shellLock = lock(new File(SHELL_LOCK));
@@ -405,6 +421,7 @@ final class RefreshSession {
                 if (!existing.isEmpty()) log.add("The monitor start mode is already set to " + existing + " outside HzUnlock.");
             }
             rolledBack = null;
+            undoneByUser = false;
             modeResult = null;
             log.add("High refresh on. Monitor timing " + (noPacesetter ? "unavailable" : "available")
                     + " (calls " + DisplayControl.pacesetterCodes() + "), phone rates "
@@ -440,6 +457,8 @@ final class RefreshSession {
         worker.shutdownNow();
         worker = null;
         active = false;
+        // Nothing reconnects the monitor without DeX's switch, so undo an unconfirmed mode here.
+        if (modeTarget != null && switchStart != null && replugOnly()) restoreOwnMode();
         // Disarm first: switching DeX back to its standard modes reconnects the monitor, which
         // must come up in its own mode.
         if (racer != null) racer.disarm();
@@ -496,6 +515,7 @@ final class RefreshSession {
         pacedRetried.clear();
         noPhoneHold = false;
         phoneHoldFailures = 0;
+        awaitingReplug = false;
         pacedMonitor = null;
         seenMonitors.clear();
         connectedSince.clear();
@@ -512,7 +532,10 @@ final class RefreshSession {
     }
 
     private void unlockHighResolution(String reason) {
-        if (!DisplayControl.hasHighResolutionSwitch()) return;
+        if (!DisplayControl.hasHighResolutionSwitch()) {
+            if (reason.equals("start")) log.add("No DeX high-resolution switch: " + DisplayControl.highResolutionProblem());
+            return;
+        }
         try {
             DisplayControl.setHighResolution(true);
             highResOn = true;
@@ -588,7 +611,7 @@ final class RefreshSession {
             Long dropped = pacedMonitor != null && !present.contains(pacedMonitor) ? pacedMonitor : null;
             if (dropped != null) pacedMonitor = null;
             boolean pacedDrop = dropped != null && now - pacedSince <= PACED_DROP_MS && !settling
-                    && modeTarget == null && highResOn && phonePaced.add(dropped);
+                    && modeTarget == null && !awaitingReplug && (highResOn || replugOnly()) && phonePaced.add(dropped);
             if (pacedDrop) {
                 linkDrops.pause();
                 log.add("Android removed the monitor " + Math.max(0, (now - pacedSince) / 1000) + " s after app timing "
@@ -596,8 +619,10 @@ final class RefreshSession {
                         ? " again. The phone screen paces apps for this monitor from now on."
                         : ". The phone screen paces apps until the monitor stays connected for "
                         + PACED_RETRY_MS / 1000 + " s."));
-            } else if (settling || modeTarget != null || !highResOn) {
+            } else if (settling || modeTarget != null || awaitingReplug || !highResOn && !replugOnly()) {
                 linkDrops.pause();
+                // The asked-for unplug isn't a lost connection.
+                if (lead == null) awaitingReplug = false;
             } else {
                 LinkDropTracker.Event event = linkDrops.observe(lead != null ? lead.id() : null,
                         lead != null ? lead.active().hz() : 0f, present, now, lastUnlock);
@@ -1133,7 +1158,62 @@ final class RefreshSession {
 
     /** Without root (or without the root pieces): a start mode set through Qualcomm's display config service. */
     private boolean shellModes() {
-        return !rootModes() && racer != null && DisplayControl.canReadModes() && DisplayControl.hasHighResolutionSwitch();
+        return !rootModes() && racer != null && DisplayControl.canReadModes();
+    }
+
+    /**
+     * A phone without DeX's high-resolution switch (a report from One UI 6.1). HzUnlock can't
+     * reconnect the monitor there, so a start mode asks for a replug, and undoing one sets the
+     * monitor's own mode again through the display config service. Only the refresh rate is offered.
+     */
+    private boolean replugOnly() {
+        // Once Samsung's service has shown the switch, a later failed lookup (the service briefly
+        // unavailable) must not flip a running session into replug-only mode.
+        if (highResSeen) return false;
+        if (DisplayControl.hasHighResolutionSwitch()) {
+            highResSeen = true;
+            return false;
+        }
+        return true;
+    }
+
+    private volatile boolean highResSeen;
+    private String highResProblemText;
+    private long highResProblemAt;
+
+    /** Why the DeX switch is missing, for reports. Listing the service's calls is slow, so it is redone at most every 30 s. */
+    private String highResProblem() {
+        if (highResSeen) return null;
+        long now = SystemClock.elapsedRealtime();
+        if (highResProblemAt == 0 || now - highResProblemAt >= 30_000) {
+            highResProblemText = DisplayControl.highResolutionProblem();
+            highResProblemAt = now;
+        }
+        return highResProblemText;
+    }
+
+    /** The modes this session can start {@code display} in. */
+    private List<DisplayControl.Mode> choices(DisplayControl.Info display) {
+        List<DisplayControl.Mode> choices = modeChoices(display);
+        if (replugOnly()) {
+            DisplayControl.Mode active = display.active();
+            choices.removeIf(mode -> mode.width() != active.width() || mode.height() != active.height());
+        }
+        return choices;
+    }
+
+    /** Puts the composer back in the mode the monitor connected in, if the racer switched this connection. */
+    private void restoreOwnMode() {
+        StartModeRacer.Attempt attempt = racer.last();
+        // Only this switch's own attempt: an earlier connection may have set the same target.
+        if (attempt == null || attempt.at() < switchStartedAt || attempt.outcome() != StartModeRacer.Outcome.SET
+                || !attempt.target().equals(switchStart)
+                || attempt.previousIndex() < 0) return;
+        try {
+            if (displayConfig.set(attempt.previousIndex())) log.add("Put the monitor back in its own mode.");
+        } catch (android.os.RemoteException e) {
+            log.add("Couldn't put the monitor back in its own mode: " + DisplayControl.describe(e));
+        }
     }
 
     private boolean needsStandardModeReconnect() {
@@ -1183,8 +1263,8 @@ final class RefreshSession {
 
     /**
      * The modes the user can choose: each mode the monitor lists over this connection right now,
-     * from 24 Hz up, except the current one. A name that fits two listed modes (59.94 and 60 Hz at
-     * one size) is left out, because the composer would take whichever it finds first. The
+     * from 24 Hz up, except the current one. A name that fits two listed modes (119.88 and 120 Hz at
+     * one size) stands for the one nearest a whole number, which the start-mode racer also takes. The
      * current resolution comes first, then larger resolutions and faster rates first. Nothing
      * here is chosen automatically.
      */
@@ -1198,7 +1278,13 @@ final class RefreshSession {
         String activeKey = modeKey(display.active());
         List<DisplayControl.Mode> choices = new ArrayList<>();
         for (Map.Entry<String, List<DisplayControl.Mode>> entry : byKey.entrySet()) {
-            if (entry.getValue().size() == 1 && !entry.getKey().equals(activeKey)) choices.add(entry.getValue().get(0));
+            if (entry.getKey().equals(activeKey)) continue;
+            // 119.88 and 120 Hz share a name; offer the one nearest a whole number (the racer picks the same).
+            DisplayControl.Mode best = null;
+            for (DisplayControl.Mode mode : entry.getValue()) {
+                if (best == null || Math.abs(mode.hz() - Math.round(mode.hz())) < Math.abs(best.hz() - Math.round(best.hz()))) best = mode;
+            }
+            choices.add(best);
         }
         DisplayControl.Mode active = display.active();
         choices.sort((a, b) -> {
@@ -1244,7 +1330,12 @@ final class RefreshSession {
         Long since = connectedSince.get(lead.id());
         if (since == null || now - since < SUGGEST_SETTLE_MS) return;
         String monitorKey = fastestKey(lead);
-        Suggestion pick = suggestion(lead, mode -> failedModes.contains(monitorKey + "|" + modeKey(mode)));
+        // A start mode at another resolution can break the picture (the composer keeps the frame it
+        // made for the first mode), so only the connected resolution is ever recommended here.
+        boolean sameSizeOnly = shellModes();
+        DisplayControl.Mode connected = lead.active();
+        Suggestion pick = suggestion(lead, mode -> failedModes.contains(monitorKey + "|" + modeKey(mode))
+                || sameSizeOnly && (mode.width() != connected.width() || mode.height() != connected.height()));
         if (pick == null) return;
         DisplayControl.Mode best = pick.mode();
         ModeTarget target = new ModeTarget(lead.id(), best.width(), best.height(), Math.round(best.hz()));
@@ -1313,11 +1404,11 @@ final class RefreshSession {
     synchronized String switchMode(long displayId, int width, int height, int hz) {
         if (worker == null || !active) return "Turn on High Refresh first.";
         if (!canSwitchModes()) {
-            return "Choosing the monitor's mode needs a Snapdragon phone (or root) and Samsung's DeX mode switch.";
+            return "This phone has no Qualcomm display service, which HzUnlock needs to choose the monitor's mode.";
         }
         boolean shell = !rootModes();
         if (!shell && rootLock == null) return "Couldn't lock the root display controls.";
-        if (!highResOn) {
+        if (!highResOn && !replugOnly()) {
             return "DeX's high-refresh modes didn't switch on, so a switch couldn't be undone. Turn High Refresh off and on again.";
         }
         if (reconnecting || modeTarget != null) return "Wait for the current reconnect to finish.";
@@ -1329,7 +1420,7 @@ final class RefreshSession {
         }
         if (lead == null || lead.id() != displayId) return "The monitor changed. Choose its mode again.";
         boolean offered = false;
-        for (DisplayControl.Mode mode : modeChoices(lead)) {
+        for (DisplayControl.Mode mode : choices(lead)) {
             if (mode.width() == width && mode.height() == height && Math.round(mode.hz()) == hz) offered = true;
         }
         ModeTarget target = new ModeTarget(lead.id(), width, height, hz);
@@ -1339,6 +1430,7 @@ final class RefreshSession {
         }
         modeShortLabel = shortLabel(target, lead.active());
         modeMonitorKey = fastestKey(lead);
+        switchResizes = shell && (width != lead.active().width() || height != lead.active().height());
         if (shell) {
             modeTarget = target;
             modePhase = ModePhase.SWITCHING;
@@ -1379,8 +1471,10 @@ final class RefreshSession {
             return "Cancelled.";
         }
         if (!keep) {
+            boolean replug = switchStart != null && replugOnly();
             rollBack("undone");
-            return "Undoing the switch. High Refresh turns off and DeX goes back to its standard modes.";
+            return replug ? "Undoing the switch."
+                    : "Undoing the switch. The monitor reconnects in its previous mode.";
         }
         if (modePhase != ModePhase.CONFIRM) return "Wait until the monitor is back.";
         try {
@@ -1481,14 +1575,26 @@ final class RefreshSession {
         if (target == null) return;
         // Stops the tick and keeps a running reconnect from switching DeX's faster modes back on.
         if (!active) return;
+        if (switchStart != null && replugOnly()) {
+            // High Refresh stays on: turning it off wouldn't reconnect or restore anything here.
+            if (modeMonitorKey != null) failedModes.add(modeMonitorKey + "|" + target.key());
+            awaitingReplug = true;
+            cancelStartSwitch("Switched back from " + (modeShortLabel != null ? modeShortLabel : target.label()) + " ("
+                    + reason + "). Unplug the monitor and plug it back in to finish.");
+            return;
+        }
         active = false;
         clearStartMode("switch undone");
         String monitor = modeMonitorKey;
         if (monitor != null) failedModes.add(monitor + "|" + target.key());
         String name = modeShortLabel != null ? modeShortLabel : target.label();
-        rolledBack = "High Refresh turned off to undo " + name + " (" + reason + "). DeX is back in its standard modes.";
+        undoneByUser = "undone".equals(reason);
+        rolledBack = undoneByUser
+                ? "Undid " + name + ". High Refresh turns back on."
+                : "High Refresh turned off to undo " + name + " (" + reason + "). DeX is back in its standard modes.";
         modeResult = rolledBack;
-        log.add("Undoing the monitor mode switch (" + reason + "): turning high refresh off.");
+        log.add("Undoing the monitor mode switch (" + reason + "): turning high refresh off"
+                + (undoneByUser ? ", then back on." : "."));
         new Thread(() -> stop(true), "hzunlock-undo").start();
     }
 
@@ -1638,6 +1744,12 @@ final class RefreshSession {
                 switchBaseline = matched;
                 switchToggled = false;
                 switchStartedAt = now - RESCUE_WAIT_MS;
+                if (replugOnly()) {
+                    // The user has to replug again, from a monitor back in its own mode.
+                    restoreOwnMode();
+                    switchToggled = true;
+                    askReplug(now);
+                }
                 return;
             }
             rollBack("the phone read the monitor too early, twice");
@@ -1653,6 +1765,10 @@ final class RefreshSession {
             // A rescue first waits for DeX to re-add the monitor by itself.
             if (switchRescue && now - switchStartedAt < RESCUE_WAIT_MS) return;
             switchToggled = true;
+            if (replugOnly()) {
+                askReplug(now);
+                return;
+            }
             String result = reconnect("monitor start mode " + target.key(), true);
             if (!reconnecting) {
                 log.add("Couldn't reconnect the monitor for its start mode: " + result);
@@ -1684,11 +1800,14 @@ final class RefreshSession {
         modePhase = ModePhase.REPLUG;
         modeDeadline = now + REPLUG_MS;
         racer.arm(switchStart, REPLUG_MS);
-        log.add("The monitor didn't reconnect. Waiting up to " + REPLUG_MS / 1000 + " s for it to be unplugged and plugged back in.");
+        log.add((replugOnly() ? "Waiting" : "The monitor didn't reconnect. Waiting") + " up to " + REPLUG_MS / 1000
+                + " s for it to be unplugged and plugged back in.");
     }
 
     /** Ends a start-mode switch that hasn't changed anything; the kept start mode, if any, stays armed. */
     private void cancelStartSwitch(String message) {
+        // A lost race leaves the composer in the new mode while the phone times the old one.
+        if (switchStart != null) restoreOwnMode();
         modeTarget = null;
         modePhase = null;
         switchStart = null;
@@ -1838,7 +1957,9 @@ final class RefreshSession {
         if (notice != null) json.put("notice", notice);
 
         JSONObject caps = new JSONObject();
-        caps.put("highRes", DisplayControl.hasHighResolutionSwitch());
+        caps.put("highRes", !replugOnly());
+        String switchProblem = highResProblem();
+        if (switchProblem != null) caps.put("highResProblem", switchProblem);
         caps.put("monitorTiming", !noPacesetter);
         caps.put("monitorTimingVerified", pacesetterVerified);
         caps.put("phoneRates", canHoldPhone());
@@ -1850,6 +1971,7 @@ final class RefreshSession {
         // "root": the composer's start-mode property; "start": set at connect without root.
         caps.put("modeMethod", rootModes() ? "root" : shellModes() ? "start" : "none");
         caps.put("displayConfig", racer != null);
+        if (shellModes() && replugOnly()) caps.put("replugToSwitch", true);
         json.put("caps", caps);
 
         ModeTarget target = modeTarget;
@@ -1863,6 +1985,7 @@ final class RefreshSession {
             switching.put("confirm", confirm);
             boolean replug = modePhase == ModePhase.REPLUG;
             if (replug) switching.put("replug", true);
+            if (switchStart != null && switchResizes) switching.put("resizes", true);
             if (switchRescue && switchStart != null) switching.put("rescue", true);
             if (confirm || replug) {
                 long left = modeDeadline - SystemClock.elapsedRealtime();
@@ -1871,7 +1994,10 @@ final class RefreshSession {
             json.put("modeSwitch", switching);
         }
         if (modeResult != null) json.put("modeResult", modeResult);
-        if (!running && rolledBack != null) json.put("rolledBack", rolledBack);
+        if (!running && rolledBack != null) {
+            json.put("rolledBack", rolledBack);
+            if (undoneByUser) json.put("undoneByUser", true);
+        }
 
         try {
             List<DisplayControl.Info> displays = DisplayControl.displays();
@@ -1910,12 +2036,28 @@ final class RefreshSession {
                     monitor.put("phonePaced", true);
                     if (!pacedRetried.contains(lead.id())) monitor.put("phonePacedRetry", true);
                 }
+                if (phone != null) {
+                    // Foldables have two screens; the one that is on paces apps when the monitor can't.
+                    monitor.put("phoneScreen", String.format(Locale.US, "%dx%d @ %.0f Hz (fastest %.0f Hz, %s)",
+                            phone.active().width(), phone.active().height(), phone.active().hz(), phone.fastest().hz(),
+                            phone.on() ? "on" : "off"));
+                    // Only when the phone's other screen goes higher: that is the foldable case.
+                    boolean otherFaster = false;
+                    for (DisplayControl.Info other : displays) {
+                        if (other.internal() && other.id() != phone.id() && other.fastest().hz() > phone.fastest().hz() + 1f) {
+                            otherFaster = true;
+                        }
+                    }
+                    if (running && (noPacesetter || phoneOnly) && otherFaster && phone.fastest().hz() < link - 1f) {
+                        monitor.put("phoneLimitHz", phone.fastest().hz());
+                    }
+                }
                 describeModes(lead, monitor);
                 if (modeControl) {
                     monitor.put("id", lead.id());
                     monitor.put("modeKey", modeKey(lead.active()));
                     JSONArray choices = new JSONArray();
-                    for (DisplayControl.Mode mode : modeChoices(lead)) {
+                    for (DisplayControl.Mode mode : choices(lead)) {
                         if (!worthChoosing(lead, mode)) continue;
                         JSONObject choice = new JSONObject();
                         choice.put("width", mode.width());
@@ -1974,6 +2116,13 @@ final class RefreshSession {
             modes.append(entry.getKey()).append(" @ ").append(entry.getValue());
         }
         out.put("modes", modes.toString());
+        // Every listed mode as the monitor reports it, so same-name modes and missing sizes show in a report.
+        StringBuilder raw = new StringBuilder();
+        for (DisplayControl.Mode mode : sorted) {
+            if (raw.length() > 0) raw.append(", ");
+            raw.append(String.format(Locale.US, "%dx%d@%.2f", mode.width(), mode.height(), mode.hz()));
+        }
+        out.put("rawModes", raw.toString());
         out.put("rates", new JSONArray(activeRates));
         out.put("maxHz", maxHz);
         if (lower != null) {

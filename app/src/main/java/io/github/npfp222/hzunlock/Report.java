@@ -32,6 +32,9 @@ final class Report {
             mark(text, caps.optBoolean("monitorTiming"), "Full monitor rate");
             mark(text, caps.optBoolean("phoneRates"), "Lower rates");
             mark(text, caps.optBoolean("heat"), "Heat protection");
+            if (caps.has("highResProblem")) {
+                text.append("DeX high-resolution switch: ").append(caps.optString("highResProblem")).append('\n');
+            }
             text.append("Timing calls: ").append(caps.optString("codes"))
                     .append(caps.optBoolean("monitorTimingVerified") ? " (verified)" : "").append('\n')
                     .append("Access: ").append(caps.optBoolean("root") ? "root" : "ADB shell").append('\n');
@@ -52,7 +55,9 @@ final class Report {
                 text.append(String.format(Locale.US, "Rates at %dx%d: ", monitor.optInt("width"), monitor.optInt("height")))
                         .append(rates.toString().replace(",", ", ")).append('\n');
             }
+            if (monitor.has("phoneScreen")) text.append("Phone screen: ").append(monitor.optString("phoneScreen")).append('\n');
             if (monitor.has("modes")) text.append("Fastest per resolution: ").append(monitor.optString("modes")).append('\n');
+            if (monitor.has("rawModes")) text.append("All listed modes: ").append(monitor.optString("rawModes")).append('\n');
             if (monitor.optBoolean("fasterListed")) text.append("Connection: started below a listed rate at this resolution\n");
             if (monitor.has("limitedHz")) {
                 text.append(String.format(Locale.US, "Connection: stays at %.0f Hz after reconnecting\n", monitor.optDouble("limitedHz")));

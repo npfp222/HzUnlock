@@ -168,10 +168,8 @@ final class StartModeRacer {
         List<DisplayConfig.Config> configs = config.configs();
         DisplayConfig.Config hit = null;
         for (DisplayConfig.Config c : configs) {
-            if (c.is(armed.width(), armed.height(), armed.hz())) {
-                hit = c;
-                break;
-            }
+            // Two modes can share a name (119.88 and 120 Hz); take the one nearest a whole number.
+            if (c.is(armed.width(), armed.height(), armed.hz()) && (hit == null || c.offset() < hit.offset())) hit = c;
         }
         int previous = config.active();
         Outcome outcome;
