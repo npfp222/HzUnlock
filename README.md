@@ -11,7 +11,7 @@ HzUnlock unlocks your monitor's full refresh rate in wired Samsung DeX. It's bui
 
 ## Install
 
-1. Download the APK from [Releases](../../releases) and install it. It needs a Samsung Galaxy phone or tablet on Android 13 (One UI 5.1) or newer.
+1. Download the APK from [Releases](../../releases) and install it. It needs a Samsung Galaxy phone or tablet on Android 14 (One UI 6) or newer; Android 13 (One UI 5.1) support is experimental.
 2. Install [Shizuku](https://shizuku.rikka.app/download/) and start it with **Wireless debugging** (or root).
 3. Open HzUnlock and tap **Allow** in the Shizuku prompt.
 4. Connect the monitor. **High Refresh** turns on by itself the first time; the switch turns it off.
@@ -26,7 +26,7 @@ HzUnlock detects what each phone supports and uses only that. **Compatibility** 
 | **Partial** | Apps at up to the phone screen's fastest rate (often 120 Hz) and its lower rates | Hidden `SurfaceControl` display-mode APIs |
 | **Limited** | DeX's high-refresh mode unlock only | Samsung DeX |
 
-**Verified:** Galaxy S24 Ultra (SM-S928U, Android 17 / One UI 9) with an Odyssey G40B at 1080p/240 Hz over a USB-C DisplayPort hub, at the Full level. Other Samsung phones, tablets, and foldables are expected to work at the level they report, but haven't been tested. Neither have rates above 240 Hz. Android 13 support hasn't been tested on a device at all. Expect Partial at best there, with the slider limited to the phone panel's real modes at its current screen resolution, so set the resolution that offers the panel's fastest rate (FHD+ on a Galaxy Note 20 Ultra). Please open an issue with **Report an Issue** and attach the saved report.
+**Verified:** Galaxy S24 Ultra (SM-S928U, Android 17 / One UI 9) with an Odyssey G40B at 1080p/240 Hz over a USB-C DisplayPort hub, at the Full level. Other Samsung phones, tablets, and foldables are expected to work at the level they report, but haven't been tested. Neither have rates above 240 Hz. Android 13 support is experimental: it hasn't been tested on a device at all. Expect Partial at best there, with the slider limited to the phone panel's real modes at its current screen resolution, so set the resolution that offers the panel's fastest rate (FHD+ on a Galaxy Note 20 Ultra). Please open an issue with **Report an Issue** and attach the saved report.
 
 High refresh also depends on the cable or hub. Some HDMI adapters stop at 120 Hz, and USB-C hubs that keep USB 3 data give DisplayPort only two lanes, which limits bandwidth (1440p at 144 Hz usually needs all four). The slider only offers rates the current connection really runs at.
 
