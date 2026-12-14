@@ -107,6 +107,8 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
 
     private JSONObject state;
     private int[] stops = DEFAULT_STOPS;
+    /** The monitor's rate the stops were made for; stops above it come from the phone screen alone. */
+    private float stopsLinkHz = Float.MAX_VALUE;
     private boolean busy;
     private boolean visible;
     private boolean dragging;
@@ -776,7 +778,7 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
         JSONObject monitor = state == null ? null : state.optJSONObject("monitor");
         JSONObject caps = state == null ? null : state.optJSONObject("caps");
 
-        // Slider stops come from the hardware: the monitor's rate plus the phone panel's slower rates.
+        // Slider stops come from the hardware: the monitor's rate plus the phone panel's other rates.
         boolean rateReady = rateOptionsReady();
         if (!rateReady) dragging = false;
         JSONArray list = rateReady ? state.optJSONArray("stops") : null;
@@ -784,6 +786,7 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
             int[] next = new int[list.length()];
             for (int i = 0; i < next.length; i++) next[i] = list.optInt(i);
             if (!Arrays.equals(next, stops)) stops = next;
+            if (monitor != null) stopsLinkHz = (float) monitor.optDouble("linkHz", Float.MAX_VALUE);
         }
         if (!dragging) {
             int selected = selectedIndex();
@@ -844,6 +847,12 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
             if (app > 0 && app < link - 1 && !RefreshSession.smooth(link, app)) {
                 status += String.format(Locale.US, " The monitor runs at %d Hz, so motion is a little less even than at "
                         + "a rate that divides it.", link);
+            } else if (app > link + 1) {
+                status += String.format(Locale.US, " The monitor still shows %d Hz. The cursor and scrolling may feel "
+                        + "quicker, at the cost of battery and heat.", link);
+                if (!RefreshSession.smooth(app, link)) {
+                    status += String.format(Locale.US, " Motion is a little less even than at a multiple of %d Hz.", link);
+                }
             }
             if (monitor.has("phoneLimitHz")) {
                 status += String.format(Locale.US, " Apps are timed by the phone screen that's on, which only goes up to %d Hz. "
@@ -1209,9 +1218,18 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
                 && !state.optBoolean("waiting") && !state.has("modeSwitch");
     }
 
+    /** The stop "fastest" stands for: the last one that isn't above the monitor's rate. */
+    private int fastestIndex() {
+        int index = 0;
+        for (int i = 0; i < stops.length; i++) {
+            if (stops[i] <= stopsLinkHz + 1f) index = i;
+        }
+        return index;
+    }
+
     private int selectedIndex() {
         float target = prefs.target();
-        if (target <= 0) return stops.length - 1;
+        if (target <= 0) return fastestIndex();
         int best = 0;
         for (int i = 0; i < stops.length; i++) {
             if (Math.abs(stops[i] - target) < Math.abs(stops[best] - target)) best = i;
@@ -1220,7 +1238,7 @@ public final class MainActivity extends Activity implements ServiceBridge.Listen
     }
 
     private void commitRate(int hz) {
-        prefs.setTarget(hz >= stops[stops.length - 1] ? Prefs.FASTEST : hz);
+        prefs.setTarget(hz == stops[fastestIndex()] ? Prefs.FASTEST : hz);
         pushSettings();
         render();
     }

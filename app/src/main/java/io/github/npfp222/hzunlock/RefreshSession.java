@@ -62,6 +62,8 @@ final class RefreshSession {
     /** How often to confirm SurfaceFlinger still has the timing source HzUnlock chose. */
     private static final long VERIFY_MS = 5_000;
     private static final float LOWEST_RATE = 24f;
+    /** The target that stands for "fastest": the monitor's own rate, whatever it is. */
+    private static final float UNLIMITED_HZ = 1000f;
     /**
      * Qualcomm's composer reads this {@code width:height:fps} string on every DisplayPort connect
      * and starts the monitor in the matching mode. Only write a validated timing and clear it once
@@ -226,6 +228,11 @@ final class RefreshSession {
     private boolean switchRescue;
     /** True when the start mode being switched to has another resolution. */
     private boolean switchResizes;
+    /**
+     * Root: the driver took {@link #DP_OFF} but kept the monitor connected (a Galaxy S22 Ultra on
+     * One UI 8 does). Modes are then set through the display config service, as without root.
+     */
+    private volatile boolean driverIgnored;
     /** True after an undo without DeX's switch, until the replug it asks for. */
     private boolean awaitingReplug;
     /**
@@ -334,7 +341,7 @@ final class RefreshSession {
     /** When the forced timing source was last read back from SurfaceFlinger. */
     private long verifiedAt;
 
-    private volatile float targetHz = 1000f;
+    private volatile float targetHz = UNLIMITED_HZ;
     private volatile boolean autoReconnect;
     private volatile boolean coolDown;
 
@@ -381,10 +388,10 @@ final class RefreshSession {
     }
 
     synchronized void configure(float target, boolean reconnect, boolean cool) {
-        targetHz = target <= 0 ? 1000f : target;
+        targetHz = target <= 0 ? UNLIMITED_HZ : target;
         autoReconnect = reconnect;
         coolDown = cool;
-        String settings = "Settings: rate " + (targetHz >= 1000f ? "fastest" : Math.round(targetHz) + " Hz")
+        String settings = "Settings: rate " + (targetHz >= UNLIMITED_HZ ? "fastest" : Math.round(targetHz) + " Hz")
                 + ", Fix Slow Connections " + (reconnect ? "on" : "off") + ", Cool Down " + (cool ? "on" : "off");
         if (!settings.equals(loggedSettings)) {
             loggedSettings = settings;
@@ -431,7 +438,6 @@ final class RefreshSession {
             // Arm before switching DeX's faster modes on: that reconnects the monitor, and a kept
             // start mode has to be set on that very connection.
             armKeptStart();
-            if (keptStart != null && racer != null) log.add("Monitor start mode: " + keptStart.label() + " (kept earlier).");
             unlockHighResolution("start");
             worker = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "hzunlock-session"));
             worker.scheduleWithFixedDelay(this::tick, 0, TICK_MS, TimeUnit.MILLISECONDS);
@@ -703,10 +709,18 @@ final class RefreshSession {
                     log.add("The monitor stayed connected for " + PACED_RETRY_MS / 1000 + " s. App timing moves back to it.");
                 }
                 PhoneRate phoneRate = null;
-                if (phone != null && canHoldPhone() && (noPacesetter || phoneOnly || want < link - 1f)) {
-                    // Without pacesetter control the phone panel always paces, up to the monitor's rate.
-                    float ceiling = noPacesetter ? link + 1f : link - 1f;
-                    phoneRate = phoneRateFor(phone, want, ceiling, !noRenderCaps);
+                if (phone != null && canHoldPhone()) {
+                    // A rate picked above the monitor's: the phone panel draws faster than the monitor
+                    // shows. Never for "fastest", which means the monitor's own rate.
+                    if (targetHz < UNLIMITED_HZ && want > link + 1f) {
+                        phoneRate = phoneRateFor(phone, want, want + 0.5f, !noRenderCaps);
+                        if (phoneRate != null && phoneRate.hz() <= link + 1f) phoneRate = null;
+                    }
+                    if (phoneRate == null && (noPacesetter || phoneOnly || want < link - 1f)) {
+                        // Without pacesetter control the phone panel always paces, up to the monitor's rate.
+                        float ceiling = noPacesetter ? link + 1f : link - 1f;
+                        phoneRate = phoneRateFor(phone, want, ceiling, !noRenderCaps);
+                    }
                 }
                 if (phoneRate != null && !hold(phone.id(), DisplayControl.token(phone.id()), phoneRate)) {
                     // SurfaceFlinger refused apps drawing below the panel's rate; the next tick
@@ -1151,12 +1165,17 @@ final class RefreshSession {
         return rootModes() || shellModes();
     }
 
-    /** Root: the composer's start-mode property and a driver reconnect. */
+    /**
+     * Root: the composer's start-mode property and a driver reconnect. Not on a driver that ignored
+     * the disconnect, and not while a start mode is kept: only {@link #racer} sets that on every
+     * connect, and the property would work against it.
+     */
     private boolean rootModes() {
+        if (racer != null && (driverIgnored || keptStart != null)) return false;
         return root && DisplayControl.canReadModes() && DisplayControl.hasHighResolutionSwitch() && new File(DP_DEX).exists();
     }
 
-    /** Without root (or without the root pieces): a start mode set through Qualcomm's display config service. */
+    /** Without {@link #rootModes}: a start mode set through Qualcomm's display config service. */
     private boolean shellModes() {
         return !rootModes() && racer != null && DisplayControl.canReadModes();
     }
@@ -1227,19 +1246,28 @@ final class RefreshSession {
         }
     }
 
-    /** The numeric DeX toggle can skip hotplug when the preferred and standard timings agree. */
+    /**
+     * The numeric DeX toggle can skip hotplug when the preferred and standard timings agree, so this
+     * asks the driver to disconnect. When the driver ignores that, the switch goes on as it does
+     * without root.
+     */
     private void reconnectForMode(ModeTarget requested) throws Exception {
         if (!active) return;
         DisplayControl.Info current = lead(DisplayControl.displays());
         if (current == null || current.id() != requested.display()) throw new IOException("The monitor changed.");
+        boolean ignored = false;
         try {
             write(DP_DEX, DP_OFF);
             long deadline = SystemClock.elapsedRealtime() + MODE_DISCONNECT_MS;
             while (active && lead(DisplayControl.displays()) != null) {
-                if (SystemClock.elapsedRealtime() >= deadline) throw new IOException("The driver did not disconnect the monitor.");
+                if (SystemClock.elapsedRealtime() >= deadline) {
+                    if (racer == null) throw new IOException("The driver did not disconnect the monitor.");
+                    ignored = true;
+                    break;
+                }
                 SystemClock.sleep(100);
             }
-            synchronized (this) {
+            if (!ignored) synchronized (this) {
                 if (!active || modeTarget != requested) return;
                 if (!readStartMode().isEmpty()) throw new IOException("A monitor start mode is already set.");
                 markStartMode(requested.key());
@@ -1254,6 +1282,17 @@ final class RefreshSession {
         } finally {
             write(DP_DEX, DP_ON);
         }
+        if (!ignored) return;
+        synchronized (this) {
+            if (!active || modeTarget != requested) return;
+            driverIgnored = true;
+            switchResizes = requested.width() != current.active().width() || requested.height() != current.active().height();
+            log.add("The driver didn't disconnect the monitor. Reconnecting it through DeX instead, as without root.");
+            beginStartSwitch(current, requested, false);
+            // This thread does the reconnect; checkStartSwitch only judges it.
+            switchToggled = true;
+        }
+        reconnectForStart(requested);
     }
 
     /** A mode's name in {@link #PROP}: the kernel's whole-number refresh, as {@code width:height:fps}. */
@@ -1624,10 +1663,12 @@ final class RefreshSession {
 
     // ---- start mode without root ----------------------------------------------------------
 
-    /** Arms the racer for the kept start mode, if there is one and HzUnlock sets it without root. */
+    /** Arms the racer for the kept start mode, if there is one and this phone lets HzUnlock set it. */
     private void armKeptStart() {
         StartModeRacer.Target start = keptStart;
-        if (racer != null && start != null && shellModes()) racer.arm(start, StartModeRacer.AFTER_DISCONNECT_MS);
+        if (racer == null || start == null || !shellModes()) return;
+        racer.arm(start, StartModeRacer.AFTER_DISCONNECT_MS);
+        log.add("Monitor start mode: " + start.label() + " (kept earlier).");
     }
 
     /**
@@ -1937,7 +1978,11 @@ final class RefreshSession {
 
     private void saveStart(StartModeRacer.Target start) {
         try {
+            // Root and ADB services share this file. Shell can't write over root's, but may delete it here.
+            java.nio.file.Files.deleteIfExists(START_FILE.toPath());
             java.nio.file.Files.write(START_FILE.toPath(), start.serialize().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            //noinspection ResultOfMethodCallIgnored,SetWorldReadable
+            START_FILE.setReadable(true, false);
         } catch (Exception e) {
             log.add("Couldn't save the start mode; it lasts until High Refresh turns off: " + DisplayControl.describe(e));
         }
@@ -1968,7 +2013,7 @@ final class RefreshSession {
         caps.put("root", root);
         boolean modeControl = canSwitchModes();
         caps.put("monitorModes", modeControl);
-        // "root": the composer's start-mode property; "start": set at connect without root.
+        // "root": the composer's start-mode property; "start": set at connect, which needs no root.
         caps.put("modeMethod", rootModes() ? "root" : shellModes() ? "start" : "none");
         caps.put("displayConfig", racer != null);
         if (shellModes() && replugOnly()) caps.put("replugToSwitch", true);
@@ -2015,8 +2060,13 @@ final class RefreshSession {
                     }
                 }
                 if (stops.isEmpty()) stops.add(Math.round(noPacesetter && phone != null ? Math.min(phone.fastest().hz(), link) : link));
-                // Only rates the current connection really runs at. The slider paces apps; it never
-                // changes the monitor's own mode, which only root can choose (Monitor Mode).
+                if (phone != null && canHoldPhone()) {
+                    // The panel's own modes above the monitor's rate: apps draw faster than it shows.
+                    for (PhoneRate rate : phoneRates(phone, Float.MAX_VALUE, false)) {
+                        if (rate.hz() > link + 1f) stops.add(Math.round(rate.hz()));
+                    }
+                }
+                // The slider paces apps; it never changes the monitor's own mode (Monitor Mode does).
                 json.put("stops", new JSONArray(stops));
 
                 JSONObject monitor = new JSONObject();
